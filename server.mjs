@@ -159,6 +159,7 @@ db.exec(`
 		code TEXT
 	);
 	CREATE INDEX IF NOT EXISTS checks_target_ts ON checks (target, ts);
+	CREATE INDEX IF NOT EXISTS checks_ts ON checks (ts);
 	CREATE TABLE IF NOT EXISTS host (
 		ts INTEGER PRIMARY KEY,
 		cpu REAL NOT NULL,
@@ -305,7 +306,12 @@ function send(res, status, body, cache = "no-store", gz = null) {
 }
 
 const server = createServer((req, res) => {
-	const path = new URL(req.url || "/", "http://local").pathname.replace(/\/+$/, "") || "/";
+	let path;
+	try {
+		path = new URL(req.url || "/", "http://local").pathname.replace(/\/+$/, "") || "/";
+	} catch {
+		return send(res, 400, { error: "bad request" });
+	}
 	if (req.method !== "GET" && req.method !== "HEAD") {
 		return send(res, 405, { error: "method not allowed" });
 	}
