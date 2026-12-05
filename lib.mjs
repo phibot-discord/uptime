@@ -201,7 +201,10 @@ export function summarizePhira(rows, { now, intervalMs }) {
 		players: r.players,
 		rooms: r.rooms,
 		cpu: r.cpu,
-		mem: r.ram_total ? round1((100 * r.ram_used) / r.ram_total) : null,
+		mem:
+			r.ram_total && r.ram_used != null
+				? round1((100 * r.ram_used) / r.ram_total)
+				: null,
 	}));
 	const last = rows.at(-1);
 	const live = last && now - last.ts <= 5 * intervalMs ? last : null;

@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import os from "node:os";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import {
 	cpuPercent,
@@ -19,13 +20,19 @@ import {
 
 const env = process.env;
 const trim = (s) => (s || "").trim().replace(/\/+$/, "");
+const gzipAsync = promisify(gzip);
+const MAX_PROBE_BODY_BYTES = 256 * 1024;
+const posInt = (raw, fallback, min) => {
+	const n = Number(raw);
+	return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+};
 
 const cfg = {
 	host: env.UPTIME_HOST || "127.0.0.1",
-	port: Number(env.UPTIME_PORT || 9321),
+	port: posInt(env.UPTIME_PORT || 9321, 9321, 1),
 	db: env.UPTIME_DB || fileURLToPath(new URL("./data/uptime.db", import.meta.url)),
-	intervalMs: Number(env.UPTIME_INTERVAL_SEC || 60) * 1000,
-	timeoutMs: Number(env.UPTIME_TIMEOUT_SEC || 10) * 1000,
+	intervalMs: posInt(env.UPTIME_INTERVAL_SEC || 60, 60, 1) * 1000,
+	timeoutMs: posInt(env.UPTIME_TIMEOUT_SEC || 10, 10, 1) * 1000,
 	keepMs: 31 * DAY,
 	cacheMs: 30_000,
 	publicUrl: trim(env.UPTIME_PUBLIC_URL) || "https://api.phibot.dev/uptime",
@@ -45,7 +52,30 @@ const cfg = {
 	},
 };
 
-async function probe(url, { headers, accept }) {
+async function readTextCapped(res, maxBytes = MAX_PROBE_BODY_BYTES) {
+	const declared = Number(res.headers.get("content-length") ?? "");
+	if (Number.isFinite(declared) && declared > maxBytes) {
+		await res.body?.cancel().catch(() => {});
+		return "";
+	}
+	if (!res.body) return "";
+	const reader = res.body.getReader();
+	const chunks = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > maxBytes) {
+			await reader.cancel().catch(() => {});
+			return "";
+		}
+		chunks.push(value);
+	}
+	return Buffer.concat(chunks, total).toString("utf8");
+}
+
+async function probe(url, { headers, accept, readBody = true }) {
 	const started = performance.now();
 	try {
 		const res = await fetch(url, {
@@ -53,7 +83,12 @@ async function probe(url, { headers, accept }) {
 			redirect: "manual",
 			signal: AbortSignal.timeout(cfg.timeoutMs),
 		});
-		const body = await res.text();
+		let body = "";
+		if (readBody) {
+			body = await readTextCapped(res);
+		} else {
+			await res.body?.cancel().catch(() => {});
+		}
 		const latency = Math.round(performance.now() - started);
 		return accept(res.status, body)
 			? { ok: 1, latency, code: null, body }
@@ -83,9 +118,17 @@ async function checkPhira() {
 	if (!result.ok) return result;
 	const rooms = await fetch(`${cfg.phira.url}/v1/rooms`, {
 		headers,
+		redirect: "manual",
 		signal: AbortSignal.timeout(cfg.timeoutMs),
 	})
-		.then((res) => res.text().then((text) => (res.ok ? readJson(text) : null)))
+		.then(async (res) => {
+			if (!res.ok) {
+				await res.body?.cancel().catch(() => {});
+				return null;
+			}
+			const text = await readTextCapped(res);
+			return text ? readJson(text) : null;
+		})
 		.catch(() => null);
 	return { ...result, phira: parsePhira(readJson(result.body), rooms) };
 }
@@ -115,6 +158,7 @@ const TARGETS = [
 					probe(`${cfg.workerUrl}/`, {
 						headers: { Authorization: `Bearer ${cfg.unpack.secret}` },
 						accept: (status) => status === 200,
+						readBody: false,
 					})
 			: notConfigured,
 	},
@@ -126,6 +170,7 @@ const TARGETS = [
 					probe(`http://${cfg.unpack.listen}/status`, {
 						headers: { "x-phi-proxy-key": cfg.unpack.secret },
 						accept: (status) => status === 200,
+						readBody: false,
 					})
 			: notConfigured,
 	},
@@ -179,6 +224,10 @@ db.exec(`
 		ram_used INTEGER,
 		ram_total INTEGER
 	);
+	CREATE TABLE IF NOT EXISTS meta (
+		k TEXT PRIMARY KEY,
+		v TEXT NOT NULL
+	);
 `);
 
 const insertCheck = db.prepare(
@@ -200,13 +249,44 @@ const selectPhira = db.prepare(
 	"SELECT ts, players, rooms, playing, cpu, cpu_proc, ram_proc, ram_used, ram_total FROM phira WHERE ts >= ? ORDER BY ts",
 );
 const selectFirst = db.prepare("SELECT MIN(ts) AS first FROM checks");
+const selectTargetFirsts = db.prepare(
+	"SELECT target, MIN(ts) AS first FROM checks GROUP BY target",
+);
+const selectMeta = db.prepare("SELECT v FROM meta WHERE k = ?");
+const setMetaOnce = db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)");
 const purgeChecks = db.prepare("DELETE FROM checks WHERE ts < ?");
 const purgeHost = db.prepare("DELETE FROM host WHERE ts < ?");
 const purgePhira = db.prepare("DELETE FROM phira WHERE ts < ?");
 
+function initStartedMeta() {
+	const first = selectFirst.get()?.first;
+	if (first != null) setMetaOnce.run("started_at", String(first));
+	for (const row of selectTargetFirsts.all()) {
+		if (row?.target && row.first != null) {
+			setMetaOnce.run(`first:${row.target}`, String(row.first));
+		}
+	}
+}
+initStartedMeta();
+
+function metaTs(key, fallback) {
+	const raw = selectMeta.get(key)?.v;
+	const n = raw != null ? Number(raw) : Number.NaN;
+	if (Number.isFinite(n)) {
+		return fallback != null ? Math.min(n, fallback) : n;
+	}
+	return fallback;
+}
+
 let lastCpu = null;
 let lastPurge = 0;
 let cached = null;
+let summaryPromise = null;
+let tickTimer = null;
+let activeTick = null;
+let shuttingDown = false;
+
+const yieldLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 async function sampleHost(ts) {
 	const [stat, meminfo] = await Promise.all([
@@ -229,12 +309,17 @@ async function sampleHost(ts) {
 }
 
 async function tick() {
+	if (shuttingDown) return;
 	const ts = Date.now();
 	const results = await Promise.all(TARGETS.map((t) => t.run()));
+	if (shuttingDown) return;
 	db.exec("BEGIN");
 	try {
+		setMetaOnce.run("started_at", String(ts));
 		results.forEach((r, i) => {
-			insertCheck.run(ts, TARGETS[i].id, r.ok, r.latency, r.code);
+			const id = TARGETS[i].id;
+			insertCheck.run(ts, id, r.ok, r.latency, r.code);
+			setMetaOnce.run(`first:${id}`, String(ts));
 			if (r.phira) {
 				const p = r.phira;
 				insertPhira.run(ts, p.players, p.rooms, p.playing, p.cpu, p.cpuProc, p.ramProc, p.ramUsed, p.ramTotal);
@@ -246,50 +331,88 @@ async function tick() {
 		throw err;
 	}
 	await sampleHost(ts).catch((err) => console.error("host sample failed:", err.message));
+	if (shuttingDown) return;
 	if (ts - lastPurge > 3_600_000) {
 		purgeChecks.run(ts - cfg.keepMs);
 		purgeHost.run(ts - cfg.keepMs);
 		purgePhira.run(ts - cfg.keepMs);
 		lastPurge = ts;
 	}
-	cached = null;
+	await refreshSummary().catch((err) => console.error("summary refresh failed:", err));
+}
+
+function runTick() {
+	if (shuttingDown) return Promise.resolve();
+	activeTick = tick()
+		.catch((err) => console.error("tick failed:", err))
+		.finally(() => {
+			activeTick = null;
+			schedule();
+		});
+	return activeTick;
 }
 
 function schedule() {
+	if (shuttingDown) return;
 	const wait = cfg.intervalMs - (Date.now() % cfg.intervalMs);
-	setTimeout(() => {
-		tick()
-			.catch((err) => console.error("tick failed:", err))
-			.finally(schedule);
+	tickTimer = setTimeout(() => {
+		tickTimer = null;
+		runTick();
 	}, wait);
 }
 
-function summary() {
+async function buildSummary() {
 	const now = Date.now();
-	if (cached && now - cached.at < cfg.cacheMs) return cached;
 	const since = now - 31 * DAY;
-	const firstTs = selectFirst.get()?.first ?? null;
+	const firstTs = metaTs("started_at", selectFirst.get()?.first ?? null);
+	const targets = [];
+	for (const t of TARGETS) {
+		const rows = selectChecks.all(t.id, since);
+		targets.push(
+			summarizeTarget(t, rows, {
+				now,
+				firstTs: metaTs(`first:${t.id}`, rows[0]?.ts ?? null),
+				intervalMs: cfg.intervalMs,
+			}),
+		);
+		await yieldLoop();
+	}
+	const hostRows = selectHost.all(since);
+	const host = summarizeHost(hostRows, {
+		now,
+		cores: os.cpus().length,
+		uptimeSec: Math.round(os.uptime()),
+	});
+	await yieldLoop();
+	const phiraRows = selectPhira.all(since);
+	const phira = summarizePhira(phiraRows, { now, intervalMs: cfg.intervalMs });
 	const body = JSON.stringify({
 		generatedAt: now,
 		intervalSec: cfg.intervalMs / 1000,
 		since: firstTs,
-		targets: TARGETS.map((t) => {
-			const rows = selectChecks.all(t.id, since);
-			return summarizeTarget(t, rows, {
-				now,
-				firstTs: rows[0]?.ts ?? null,
-				intervalMs: cfg.intervalMs,
-			});
-		}),
-		host: summarizeHost(selectHost.all(since), {
-			now,
-			cores: os.cpus().length,
-			uptimeSec: Math.round(os.uptime()),
-		}),
-		phira: summarizePhira(selectPhira.all(since), { now, intervalMs: cfg.intervalMs }),
+		targets,
+		host,
+		phira,
 	});
-	cached = { at: now, body, gz: gzipSync(body) };
+	const gz = await gzipAsync(body);
+	cached = { at: now, body, gz };
 	return cached;
+}
+
+function refreshSummary() {
+	if (!summaryPromise) {
+		summaryPromise = buildSummary().finally(() => {
+			summaryPromise = null;
+		});
+	}
+	return summaryPromise;
+}
+
+async function summary() {
+	const now = Date.now();
+	const maxAge = Math.max(cfg.cacheMs, cfg.intervalMs + 10_000);
+	if (cached && now - cached.at < maxAge) return cached;
+	return refreshSummary();
 }
 
 function send(res, status, body, cache = "no-store", gz = null) {
@@ -317,28 +440,48 @@ const server = createServer((req, res) => {
 	}
 	if (path === "/uptime/ping" || path === "/ping") return send(res, 200, { ok: true });
 	if (path === "/uptime" || path === "/") {
-		try {
-			const { body, gz } = summary();
-			const wantsGzip = /\bgzip\b/.test(req.headers["accept-encoding"] || "");
-			return send(res, 200, body, "public, max-age=30", wantsGzip ? gz : null);
-		} catch (err) {
-			console.error("summary failed:", err);
-			return send(res, 500, { error: "summary failed" });
-		}
+		const wantsGzip = /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+		summary()
+			.then(({ body, gz }) => {
+				send(res, 200, body, "public, max-age=30", wantsGzip ? gz : null);
+			})
+			.catch((err) => {
+				console.error("summary failed:", err);
+				send(res, 500, { error: "summary failed" });
+			});
+		return;
 	}
 	send(res, 404, { error: "not found" });
 });
 
 server.listen(cfg.port, cfg.host, () => {
 	console.log(`phi-uptime on http://${cfg.host}:${cfg.port} (db ${cfg.db})`);
-	tick().catch((err) => console.error("first tick failed:", err));
-	schedule();
+	runTick();
 });
+
+async function shutdown() {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	if (tickTimer) {
+		clearTimeout(tickTimer);
+		tickTimer = null;
+	}
+	const closeServer = new Promise((resolve) => server.close(resolve));
+	const waitWork = Promise.allSettled([
+		closeServer,
+		activeTick ?? Promise.resolve(),
+		summaryPromise ?? Promise.resolve(),
+	]);
+	const timeout = new Promise((resolve) => setTimeout(resolve, 5_000));
+	await Promise.race([waitWork, timeout]);
+	try {
+		db.close();
+	} catch {}
+	process.exit(0);
+}
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
 	process.on(sig, () => {
-		server.close();
-		db.close();
-		process.exit(0);
+		void shutdown();
 	});
 }

@@ -184,4 +184,10 @@ test("phira summary shows live numbers only while samples are fresh", () => {
 	assert.equal(stale.players, null);
 	assert.equal(stale.mem, null);
 	assert.equal(stale.sampledAt, now - 10 * MINUTE);
+
+	const missingRamUsed = summarizePhira(
+		[{ ...row(now - MINUTE, 2), ram_used: null }],
+		{ now, intervalMs: MINUTE },
+	);
+	assert.equal(missingRamUsed.mem, null);
 });
