@@ -31,12 +31,12 @@ const cfg = {
 	host: env.UPTIME_HOST || "127.0.0.1",
 	port: posInt(env.UPTIME_PORT || 9321, 9321, 1),
 	db: env.UPTIME_DB || fileURLToPath(new URL("./data/uptime.db", import.meta.url)),
-	intervalMs: posInt(env.UPTIME_INTERVAL_SEC || 60, 60, 1) * 1000,
+	intervalMs: posInt(env.UPTIME_INTERVAL_SEC || 300, 300, 1) * 1000,
 	timeoutMs: posInt(env.UPTIME_TIMEOUT_SEC || 10, 10, 1) * 1000,
 	keepMs: 31 * DAY,
-	cacheMs: 30_000,
+	cacheMs: 60_000,
 	publicUrl: trim(env.UPTIME_PUBLIC_URL) || "https://api.phibot.dev/uptime",
-	workerUrl: trim(env.UPTIME_WORKER_URL) || "https://sync.phibot.dev",
+	workerUrl: trim(env.UPTIME_WORKER_URL) || "https://phi-sync.miyuki-yue.dev",
 	cf: {
 		account: env.CLOUDFLARE_ACCOUNT_ID?.trim(),
 		namespace: env.CLOUDFLARE_KV_NAMESPACE_ID?.trim(),
@@ -443,7 +443,13 @@ const server = createServer((req, res) => {
 		const wantsGzip = /\bgzip\b/.test(req.headers["accept-encoding"] || "");
 		summary()
 			.then(({ body, gz }) => {
-				send(res, 200, body, "public, max-age=30", wantsGzip ? gz : null);
+				send(
+					res,
+					200,
+					body,
+					"public, max-age=30, s-maxage=60, stale-while-revalidate=300",
+					wantsGzip ? gz : null,
+				);
 			})
 			.catch((err) => {
 				console.error("summary failed:", err);
